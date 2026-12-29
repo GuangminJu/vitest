@@ -3,9 +3,11 @@ import type { DevEnvironment, TransformResult } from 'vite'
 import type { ModuleType, VitestFetchResult } from '../../types/general'
 import type { Vitest } from '../core'
 import type { ResolvedConfig } from '../types/config'
+import type { StaleSymlink } from './symlinkResolution'
 import { hash } from 'node:crypto'
 import fs, { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { cleanUrl } from '@vitest/utils/helpers'
 import { basename, dirname, join, relative } from 'pathe'
 import c from 'tinyrainbow'
 import { searchForWorkspaceRoot } from 'vite'
@@ -13,6 +15,7 @@ import { createDebugger } from '../../utils/debugger'
 import { appendCacheMeta, appendSourceMap, splitCachedModule } from '../../utils/moduleSourceMap'
 import { withLabel } from '../reporters/renderers/utils'
 import { forgetCacheDirTag, tagCacheDir } from './cachedirTag'
+import { SymlinkResolutionCache } from './symlinkResolution'
 
 const debugFs = createDebugger('vitest:cache:fs')
 const debugMemory = createDebugger('vitest:cache:memory')
@@ -63,7 +66,7 @@ export class FileSystemModuleCache {
   private rootCache: string
   private lockfile: Lockfile | undefined
 
-  private version = '1.0.0-beta.11'
+  private version = '1.0.0-beta.12'
   private fsCacheRoots = new WeakMap<ResolvedConfig, string | null>()
   private fsEnvironmentHashMap = new WeakMap<DevEnvironment, string>()
   private fsCacheKeyGenerators = new WeakMap<ResolvedConfig, Set<CacheKeyIdGenerator>>()
@@ -75,6 +78,12 @@ export class FileSystemModuleCache {
     // Map<id, tmp | null>
     Map<string, string | null>
   >()
+  private observedResolutions = new WeakMap<
+    DevEnvironment,
+    // Map<importerId, Map<resolvedId, Set<rawSpecifier>>>
+    Map<string, Map<string, Set<string>>>
+  >()
+  private symlinkResolution = new SymlinkResolutionCache()
   private manifests = new Map<string, ManifestState>()
   private manifestEntries = new WeakMap<DevEnvironment, ManifestEntries>()
 
@@ -277,11 +286,72 @@ export class FileSystemModuleCache {
   invalidateCachePath(environment: DevEnvironment, id: string): void {
     debugFs?.(`cache for ${id} in ${environment.name} environment is invalidated`)
     this.fsCacheKeys.get(environment)?.delete(id)
+    this.observedResolutions.get(environment)?.delete(id)
+    this.symlinkResolution.clear()
   }
 
   invalidateAllCachePaths(environment: DevEnvironment): void {
     debugFs?.(`the ${environment.name} environment cache is invalidated`)
     this.fsCacheKeys.get(environment)?.clear()
+    this.observedResolutions.get(environment)?.clear()
+    this.symlinkResolution.clear()
+  }
+
+  recordObservedResolution(
+    environment: DevEnvironment,
+    importer: string,
+    rawId: string,
+    resolvedId: string,
+  ): void {
+    let byImporter = this.observedResolutions.get(environment)
+    if (!byImporter) {
+      byImporter = new Map()
+      this.observedResolutions.set(environment, byImporter)
+    }
+    let byResolved = byImporter.get(importer)
+    if (!byResolved) {
+      byResolved = new Map()
+      byImporter.set(importer, byResolved)
+    }
+    let rawIds = byResolved.get(resolvedId)
+    if (!rawIds) {
+      rawIds = new Set()
+      byResolved.set(resolvedId, rawIds)
+    }
+    rawIds.add(rawId)
+  }
+
+  getObservedResolutions(
+    environment: DevEnvironment,
+    importer: string,
+  ): Map<string, Set<string>> | undefined {
+    return this.observedResolutions.get(environment)?.get(importer)
+  }
+
+  resolveRealpath(filePath: string): string | null {
+    return this.symlinkResolution.resolveRealpath(filePath)
+  }
+
+  findStaleSymlink(symlinks: Record<string, string> | undefined): StaleSymlink | undefined {
+    return this.symlinkResolution.findStaleSymlink(symlinks)
+  }
+
+  collectImportDependencies(
+    importerId: string,
+    rawIds: Iterable<string> | undefined,
+    resolvedId: string,
+    resolvedFile: string | null,
+    symlinks: Record<string, string>,
+    specifiers: Record<string, string>,
+  ): void {
+    this.symlinkResolution.collectImportDependencies(
+      importerId,
+      rawIds,
+      resolvedId,
+      resolvedFile,
+      symlinks,
+      specifiers,
+    )
   }
 
   recordRead(cachePath: string): void {
@@ -307,6 +377,7 @@ export class FileSystemModuleCache {
     this.createdCachePath = undefined
     this.readModules.clear()
     this.transformedModules.clear()
+    this.symlinkResolution.clear()
   }
 
   getMemoryCachePath(environment: DevEnvironment, id: string): string | null | undefined {
@@ -438,7 +509,19 @@ export class FileSystemModuleCache {
       ? environment.config.cacheDir + depsOptimizer.metadata.browserHash
       : ''
 
-    hashString += id + fileContent + environmentHash + coverageAffectsCache + optimizerHash
+    // when `preserveSymlinks` is enabled, `id` stays at the link path even if
+    // the link target changes; include the canonical realpath to avoid stale hits
+    const preservedSymlinkRealpath = config.resolve.preserveSymlinks
+      ? (this.symlinkResolution.resolveRealpath(cleanUrl(id)) ?? '')
+      : ''
+
+    hashString +=
+      id +
+      fileContent +
+      environmentHash +
+      coverageAffectsCache +
+      optimizerHash +
+      preservedSymlinkRealpath
 
     const cacheKey = hash('sha1', hashString, 'hex')
 
@@ -705,6 +788,10 @@ export interface CachedModuleImports {
   urls: string[]
   // resolved ids that differ from the id derived from the url
   ids: Record<string, string>
+  // symlink/junction paths traversed during resolution -> realpath at transform time
+  symlinks?: Record<string, string>
+  // fallback: import specifiers whose resolution could not be traced to a symlink -> resolved id
+  specifiers?: Record<string, string>
 }
 
 /**

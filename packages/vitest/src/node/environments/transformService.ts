@@ -31,6 +31,7 @@ import { dirname, isAbsolute, join } from 'pathe'
 import c from 'tinyrainbow'
 import { fetchModule } from 'vite'
 import { createDebugger } from '../../utils/debugger'
+import { normalizeFsPath } from '../cache/symlinkResolution'
 import { detectModuleType } from '../resolver'
 import { fsPathFromId } from '../vite'
 import {
@@ -52,6 +53,7 @@ const readFilePromises = new Map<string, Promise<string | null>>()
 
 export class ModuleTransformService {
   private tmpDirectories = new Set<string>()
+  private observedEnvironments = new WeakSet<DevEnvironment>()
   private fsCacheEnabled: boolean
   // the module type is only needed by the evaluator to decide if CJS
   // variables should be provided to the module, so don't waste time
@@ -235,6 +237,8 @@ export class ModuleTransformService {
       return cachedModule
     }
 
+    this.ensureResolveIdObserved(environment)
+
     const result = await this.fetchAndProcess(
       environment,
       url,
@@ -323,12 +327,31 @@ export class ModuleTransformService {
     return bundled
   }
 
+  private ensureResolveIdObserved(environment: DevEnvironment): void {
+    if (this.observedEnvironments.has(environment)) {
+      return
+    }
+    this.observedEnvironments.add(environment)
+    const pluginContainer = environment.pluginContainer
+    const originalResolveId = pluginContainer.resolveId.bind(pluginContainer)
+    pluginContainer.resolveId = async (rawId, importer, options) => {
+      const resolved = await originalResolveId(rawId, importer, options)
+      if (importer && resolved && !resolved.external && resolved.id) {
+        this.fsCache.recordObservedResolution(environment, importer, rawId, resolved.id)
+      }
+      return resolved
+    }
+  }
+
   private getCachedImports(
     environment: DevEnvironment,
     node: EnvironmentModuleNode,
   ): CachedModuleImports {
     const imports: CachedModuleImports = { urls: [], ids: {} }
-    node.importedModules.forEach(({ url, id }) => {
+    const observed = node.id ? this.fsCache.getObservedResolutions(environment, node.id) : undefined
+    const symlinks: Record<string, string> = {}
+    const specifiers: Record<string, string> = {}
+    node.importedModules.forEach(({ url, id, file }) => {
       if (id == null) {
         return
       }
@@ -336,7 +359,23 @@ export class ModuleTransformService {
       if (id !== urlToId(environment, url)) {
         imports.ids[url] = id
       }
+      if (node.id) {
+        this.fsCache.collectImportDependencies(
+          node.id,
+          observed?.get(id),
+          id,
+          file,
+          symlinks,
+          specifiers,
+        )
+      }
     })
+    if (Object.keys(symlinks).length > 0) {
+      imports.symlinks = symlinks
+    }
+    if (Object.keys(specifiers).length > 0) {
+      imports.specifiers = specifiers
+    }
     return imports
   }
 
@@ -515,11 +554,47 @@ export class ModuleTransformService {
     cachedModule: CachedInlineModuleMeta,
   ): Promise<EnvironmentModuleNode[] | undefined> {
     const safeModulePaths = getSafeModulePaths(environment)
-    const { urls, ids } = cachedModule.imports
+    const { urls, ids, symlinks, specifiers } = cachedModule.imports
+
+    const staleSymlink = this.fsCache.findStaleSymlink(symlinks)
+    if (staleSymlink) {
+      debugFs?.(
+        `${c.red('[stale]')} ${cachedModule.id} depends on link ${staleSymlink.linkPath}, which changed from ${staleSymlink.expected} to ${staleSymlink.actual ?? '<missing>'}`,
+      )
+      return undefined
+    }
+
+    if (specifiers) {
+      const specifierChecks = await Promise.all(
+        Object.entries(specifiers).map(async ([specifier, expectedId]) => {
+          const resolved = await environment.pluginContainer
+            .resolveId(specifier, cachedModule.id)
+            .catch(() => null)
+          return resolved?.id === expectedId
+        }),
+      )
+      if (specifierChecks.some((valid) => !valid)) {
+        debugFs?.(
+          `${c.red('[stale]')} ${cachedModule.id} has an import specifier that no longer resolves to the cached id`,
+        )
+        return undefined
+      }
+    }
+
+    const preserveSymlinks = environment.config.resolve.preserveSymlinks
     const importedModules = await Promise.all(
       urls.map(async (url) => {
         const id = Object.hasOwn(ids, url) ? ids[url] : urlToId(environment, url)
         const moduleNode = await environment.moduleGraph.ensureEntryFromUrl(url).catch(() => null)
+        const normalizedFile = moduleNode?.file != null ? normalizeFsPath(moduleNode.file) : null
+        const fsFileStale =
+          url.startsWith('/@fs/') &&
+          normalizedFile != null &&
+          (preserveSymlinks
+            ? !existsSync(normalizedFile)
+            : symlinks && Object.hasOwn(symlinks, normalizedFile)
+              ? false
+              : this.fsCache.resolveRealpath(normalizedFile) !== normalizedFile)
         const stale =
           !moduleNode ||
           moduleNode.id !== id ||
@@ -527,8 +602,8 @@ export class ModuleTransformService {
           (url[0] !== '/' &&
             ((await environment.pluginContainer.resolveId(url, cachedModule.id).catch(() => null))
               ?.id ?? id) !== id) ||
-          // the resolver trusts /@fs/ urls without checking that the file exists
-          (url.startsWith('/@fs/') && moduleNode.file != null && !existsSync(moduleNode.file))
+          // the resolver trusts /@fs/ urls without checking that the file still exists or became a symlink
+          fsFileStale
         if (stale) {
           debugFs?.(
             `${c.red('[stale]')} ${cachedModule.id} imports ${url}, which no longer resolves to ${id}`,
